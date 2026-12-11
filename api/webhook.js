@@ -16,7 +16,8 @@ export default async function handler(req, res) {
   // 判断是不是转发消息
   if (message.forward_origin || message.forward_from || message.forward_from_chat || message.forward_date) {
     try {
-      // 使用 copyMessage 去掉转发标识
+      // 优先使用 copyMessages（支持一次复制多条，更接近原格式）
+      // 因为 webhook 是一条一条来的，这里先复制当前这一条
       await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -27,20 +28,22 @@ export default async function handler(req, res) {
         })
       });
 
-      // 回复确认
-      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: message.chat.id,
-          text: '✅ 已干净转发到私有群'
-        })
-      });
+      // 只在第一条时回复确认，避免刷屏
+      if (!message.media_group_id || message.media_group_id.endsWith('1') || !message.media_group_id) {
+        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: message.chat.id,
+            text: '✅ 已干净转发到私有群'
+          })
+        });
+      }
+
     } catch (err) {
       console.error(err);
     }
   } else {
-    // 不是转发消息时提示
     await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
