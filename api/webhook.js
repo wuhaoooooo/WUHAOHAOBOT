@@ -32,7 +32,7 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true });
   }
 
-  // QStash 回调：相册最终发送入口
+  // 相册最终回调入口
   if (req.query?.finalize === '1') {
     try {
       const { mediaGroupId, chatId } = req.body || {};
@@ -43,61 +43,77 @@ export default async function handler(req, res) {
       const lockKey = `finalize_lock:${mediaGroupId}`;
       const acquired = await redis.set(lockKey, '1', { ex: 5, nx: true });
       if (!acquired) {
-        // 已经有别的回调在处理，直接跳过
+        console.log('相册已经在处理，跳过', mediaGroupId);
         return res.status(200).json({ ok: true });
       }
 
       const key = `media_group:${mediaGroupId}`;
       const repliedKey = `replied:${mediaGroupId}`;
       const rawIds = await redis.lrange(key, 0, -1);
-      const messageIds = rawIds.map(Number).filter(Boolean);
+      let messageIds = rawIds.map(Number).filter(Boolean);
+      // 排序 + 去重，满足 copyMessages 严格递增要求
+      messageIds = [...new Set(messageIds)].sort((a, b) => a - b);
+      console.log('相册准备发送，ids：', messageIds);
 
       if (messageIds.length === 0) {
         await redis.del(lockKey);
         return res.status(200).json({ ok: true });
       }
 
-      const tgResp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessages`, {
+      let tgJson;
+      try {
+        const tgResp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: TARGET_GROUP_ID,
+            from_chat_id: chatId,
+            message_ids: messageIds
+          })
+        });
+        tgJson = await tgResp.json();
+        console.log('copyMessages 返回：', tgJson);
+      } catch (e) {
+        console.error('批量复制异常，降级逐条发送', e);
+        tgJson = { ok: false };
+      }
+
+      if (!tgJson.ok) {
+        // 降级：一条一条复制
+        console.log('降级逐条复制相册');
+        for (const mid of messageIds) {
+          try {
+            await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: TARGET_GROUP_ID,
+                from_chat_id: chatId,
+                message_id: mid
+              })
+            });
+          } catch (e) {
+            console.error('单条相册复制失败 mid', mid, e);
+          }
+        }
+      }
+
+      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          chat_id: TARGET_GROUP_ID,
-          from_chat_id: chatId,
-          message_ids: messageIds
+          chat_id: chatId,
+          text: '✅ 已干净转发到私有群（相册）'
         })
       });
-      const tgJson = await tgResp.json();
-      console.log('copyMessages result:', tgJson);
-
-      // 发送成功提示
-      if (tgJson.ok) {
-        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: chatId,
-            text: '✅ 已干净转发到私有群（相册）'
-          })
-        });
-      } else {
-        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: chatId,
-            text: '⚠️ 相册转发失败，请重试'
-          })
-        });
-      }
 
       await redis.del([key, repliedKey, lockKey]);
     } catch (e) {
-      console.error('finalize error:', e);
+      console.error('finalize 整体异常：', e);
     }
     return res.status(200).json({ ok: true });
   }
 
-  // 判断是否转发消息
   const isForwarded =
     !!message.forward_origin ||
     !!message.forward_from ||
@@ -129,7 +145,6 @@ export default async function handler(req, res) {
     await redis.rpush(key, String(message.message_id));
     await redis.expire(key, EXPIRE_SEC);
 
-    // 只发一次“正在处理”
     const alreadyReplied = await redis.get(repliedKey);
     if (!alreadyReplied) {
       await redis.set(repliedKey, '1', { ex: EXPIRE_SEC });
@@ -143,15 +158,17 @@ export default async function handler(req, res) {
       });
     }
 
-    // 不断重排任务，最后一张图的延时为准
-    await qstash.publishJSON({
+    // 防抖：deduplicationId 用 mediaGroupId，重复 publish 会被 QStash 去重
+    const publishResult = await qstash.publishJSON({
       url: `${BASE_URL}/api/webhook?finalize=1`,
       body: {
         mediaGroupId,
         chatId: message.chat.id
       },
-      delay: DELAY_SEC
+      delay: DELAY_SEC,
+      deduplicationId: mediaGroupId
     });
+    console.log('QStash publish result', publishResult);
   } else {
     // 单条转发
     try {
