@@ -1,3 +1,10 @@
+import { Redis } from '@upstash/redis';
+
+const redis = new Redis({
+  url: process.env.UPSTASH_REDIS_REST_URL,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN,
+});
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(200).json({ ok: true });
@@ -16,20 +23,58 @@ export default async function handler(req, res) {
   // 判断是不是转发消息
   if (message.forward_origin || message.forward_from || message.forward_from_chat || message.forward_date) {
     try {
-      // 优先使用 copyMessages（支持一次复制多条，更接近原格式）
-      // 因为 webhook 是一条一条来的，这里先复制当前这一条
-      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: TARGET_GROUP_ID,
-          from_chat_id: message.chat.id,
-          message_id: message.message_id
-        })
-      });
+      const mediaGroupId = message.media_group_id;
 
-      // 只在第一条时回复确认，避免刷屏
-      if (!message.media_group_id || message.media_group_id.endsWith('1') || !message.media_group_id) {
+      if (mediaGroupId) {
+        // 是相册，把当前消息 ID 存进 Redis
+        const key = `media_group:${mediaGroupId}`;
+        await redis.rpush(key, message.message_id);
+        await redis.expire(key, 10); // 10秒后自动过期
+
+        // 获取目前已收集到的所有消息 ID
+        const messageIds = await redis.lrange(key, 0, -1);
+
+        // 如果收集到的数量比较多，或者这是最后几条，尝试一起复制
+        // 这里简单处理：每次都尝试用 copyMessages 复制当前已有的
+        if (messageIds.length >= 1) {
+          await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: TARGET_GROUP_ID,
+              from_chat_id: message.chat.id,
+              message_ids: messageIds.map(id => parseInt(id))
+            })
+          });
+        }
+
+        // 只回复一次确认
+        const repliedKey = `replied:${mediaGroupId}`;
+        const alreadyReplied = await redis.get(repliedKey);
+        if (!alreadyReplied) {
+          await redis.set(repliedKey, '1', { ex: 10 });
+          await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: message.chat.id,
+              text: '✅ 已干净转发到私有群（相册）'
+            })
+          });
+        }
+
+      } else {
+        // 普通单条消息
+        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: TARGET_GROUP_ID,
+            from_chat_id: message.chat.id,
+            message_id: message.message_id
+          })
+        });
+
         await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
