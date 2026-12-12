@@ -1,6 +1,5 @@
-import { Redis } from "@upstash/redis";
-import { Client } from "@upstash/qstash";
-import axios from "axios";
+import { Redis } from '@upstash/redis';
+import { Client } from '@upstash/qstash';
 
 const redis = new Redis({
   url: process.env.UPSTASH_REDIS_REST_URL,
@@ -8,81 +7,123 @@ const redis = new Redis({
 });
 
 const qstash = new Client({ token: process.env.QSTASH_TOKEN });
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const TARGET_CHAT_ID = process.env.TARGET_CHAT_ID;
-const BASE_URL = process.env.BASE_URL;
-
-async function copyMessage(chatId, messageId) {
-  return axios.post(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
-    chat_id: TARGET_CHAT_ID,
-    from_chat_id: chatId,
-    message_id: messageId
-  });
-}
 
 export default async function handler(req, res) {
-  if (req.method !== "POST") {
-    return res.status(405).json({ ok: false });
-  }
-  const body = req.body;
-
-  if (req.query.action === "sendAlbum") {
-    const mgId = body.mgId;
-    const fromChatId = body.fromChatId;
-    const keyList = `album:${mgId}:list`;
-    const keyFlag = `album:${mgId}:scheduled`;
-
-    const msgIds = await redis.lrange(keyList, 0, -1);
-    console.log("📤 相册回调，ids:", msgIds);
-
-    if (msgIds.length > 0) {
-      try {
-        for (const mid of msgIds) {
-          await copyMessage(fromChatId, Number(mid));
-        }
-        console.log("✅ 相册全部发送完成", mgId);
-      } catch (e) {
-        console.error("❌ Telegram 转发报错：", e.response?.data || e.message);
-      }
-    } else {
-      console.log("⚠️ 相册列表为空", mgId);
-    }
-    await redis.del(keyList);
-    await redis.del(keyFlag);
+  if (req.method !== 'POST') {
     return res.status(200).json({ ok: true });
   }
 
-  if (body.message) {
-    const msg = body.message;
-    if (!msg.media_group_id) {
-      try {
-        await copyMessage(msg.chat.id, msg.message_id);
-      } catch (e) {
-        console.error("❌ 单条转发失败", e.response?.data);
+  const update = req.body;
+  const message = update.message;
+
+  if (!message) {
+    return res.status(200).json({ ok: true });
+  }
+
+  const BOT_TOKEN = process.env.BOT_TOKEN;
+  const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID;
+  const BASE_URL = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'https://project-xorn6.vercel.app';
+
+  // 处理 QStash 回调（真正发送相册的地方）
+  if (req.headers['upstash-signature'] || req.query?.finalize === '1') {
+    try {
+      const { mediaGroupId, chatId } = req.body || {};
+      if (!mediaGroupId) return res.status(200).json({ ok: true });
+
+      const key = `media_group:${mediaGroupId}`;
+      const messageIds = await redis.lrange(key, 0, -1);
+
+      if (messageIds && messageIds.length > 0) {
+        // 只发送一次完整的一组
+        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: TARGET_GROUP_ID,
+            from_chat_id: chatId,
+            message_ids: messageIds.map(id => parseInt(id))
+          })
+        });
+
+        // 清理
+        await redis.del(key);
+        await redis.del(`replied:${mediaGroupId}`);
       }
-      return res.status(200).json({ ok: true });
+    } catch (e) {
+      console.error(e);
     }
+    return res.status(200).json({ ok: true });
+  }
 
-    const mgId = msg.media_group_id;
-    const keyList = `album:${mgId}:list`;
-    const keyFlag = `album:${mgId}:scheduled`;
+  // 正常消息处理
+  if (message.forward_origin || message.forward_from || message.forward_from_chat || message.forward_date) {
+    try {
+      const mediaGroupId = message.media_group_id;
 
-    await redis.rpush(keyList, msg.message_id);
-    await redis.expire(keyList, 120);
-    await redis.expire(keyFlag, 120);
+      if (mediaGroupId) {
+        // 收集消息 ID
+        const key = `media_group:${mediaGroupId}`;
+        await redis.rpush(key, message.message_id.toString());
+        await redis.expire(key, 30);
 
-    const alreadyScheduled = await redis.get(keyFlag);
-    if (!alreadyScheduled) {
-      await redis.set(keyFlag, "1");
-      await qstash.publishJSON({
-        url: `${BASE_URL}/api/webhook?action=sendAlbum`,
-        body: { mgId, fromChatId: msg.chat.id },
-        delay: 4000
-      });
-      console.log("✅ 相册新建调度", mgId);
-    } else {
-      console.log("ℹ️ 相册已在调度中", mgId);
+        // 只回复一次
+        const repliedKey = `replied:${mediaGroupId}`;
+        const alreadyReplied = await redis.get(repliedKey);
+        if (!alreadyReplied) {
+          await redis.set(repliedKey, '1', { ex: 30 });
+          await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: message.chat.id,
+              text: '✅ 已收到相册，正在处理...'
+            })
+          });
+        }
+
+        // 每次都重新安排一个 2.5 秒后的任务（最后一次会生效）
+        await qstash.publishJSON({
+          url: `${BASE_URL}/api/webhook?finalize=1`,
+          body: {
+            mediaGroupId,
+            chatId: message.chat.id
+          },
+          delay: 3, // 3秒后执行
+        });
+
+      } else {
+        // 单条消息
+        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: TARGET_GROUP_ID,
+            from_chat_id: message.chat.id,
+            message_id: message.message_id
+          })
+        });
+
+        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: message.chat.id,
+            text: '✅ 已干净转发到私有群'
+          })
+        });
+      }
+    } catch (err) {
+      console.error(err);
     }
+  } else {
+    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: message.chat.id,
+        text: '请直接把喜欢的消息转发给我，我会去掉转发标识后发到你的私有群。'
+      })
+    });
   }
 
   return res.status(200).json({ ok: true });
