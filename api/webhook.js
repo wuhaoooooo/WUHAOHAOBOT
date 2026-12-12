@@ -27,12 +27,10 @@ export default async function handler(req, res) {
 
   const body = req.body;
 
-  // QStash 回调
   if (req.query.action === "sendAlbum") {
     const mgId = body.mgId;
     const fromChatId = body.fromChatId;
     const keyList = `album:${mgId}:list`;
-    const keyFlag = `album:${mgId}:done`;
 
     const msgIds = await redis.lrange(keyList, 0, -1);
     console.log("📤 相册回调，ids:", msgIds);
@@ -50,15 +48,12 @@ export default async function handler(req, res) {
       console.log("⚠️ 相册列表为空", mgId);
     }
     await redis.del(keyList);
-    await redis.del(keyFlag);
     return res.status(200).json({ ok: true });
   }
 
-  // Telegram 推送
   if (body.message) {
     const msg = body.message;
     if (!msg.media_group_id) {
-      // 不是相册，直接转发
       try {
         await copyMessage(msg.chat.id, msg.message_id);
       } catch (e) {
@@ -67,15 +62,13 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // 是相册，存入 redis
     const mgId = msg.media_group_id;
     const keyList = `album:${mgId}:list`;
-    const keyFlag = `album:${mgId}:done`;
+    const keyFlag = `album:${mgId}:scheduled`;
 
     await redis.rpush(keyList, msg.message_id);
-    await redis.expire(keyList, 60);
+    await redis.expire(keyList, 60); // 每次收到都刷新过期
 
-    // 防止重复发定时任务
     const alreadyScheduled = await redis.get(keyFlag);
     if (!alreadyScheduled) {
       await redis.set(keyFlag, "1", { ex: 60 });
@@ -85,7 +78,7 @@ export default async function handler(req, res) {
           mgId,
           fromChatId: msg.chat.id
         },
-        delay: 1500
+        delay: 3000
       });
       console.log("✅ 相册新建调度", mgId);
     } else {
