@@ -6,7 +6,10 @@ const redis = new Redis({
   token: process.env.UPSTASH_REDIS_REST_TOKEN,
 });
 
-const qstash = new Client({ token: process.env.QSTASH_TOKEN });
+const qstash = new Client({
+  token: process.env.QSTASH_TOKEN,
+  region: "eu-central-1"
+});
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID;
@@ -32,7 +35,7 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true });
   }
 
-  // 相册最终回调入口
+  // 相册回调入口
   if (req.query?.finalize === '1') {
     try {
       const { mediaGroupId, chatId } = req.body || {};
@@ -51,7 +54,6 @@ export default async function handler(req, res) {
       const repliedKey = `replied:${mediaGroupId}`;
       const rawIds = await redis.lrange(key, 0, -1);
       let messageIds = rawIds.map(Number).filter(Boolean);
-      // 排序 + 去重，满足 copyMessages 严格递增要求
       messageIds = [...new Set(messageIds)].sort((a, b) => a - b);
       console.log('相册准备发送，ids：', messageIds);
 
@@ -79,7 +81,6 @@ export default async function handler(req, res) {
       }
 
       if (!tgJson.ok) {
-        // 降级：一条一条复制
         console.log('降级逐条复制相册');
         for (const mid of messageIds) {
           try {
@@ -158,19 +159,21 @@ export default async function handler(req, res) {
       });
     }
 
-    // 防抖：deduplicationId 用 mediaGroupId，重复 publish 会被 QStash 去重
-    const publishResult = await qstash.publishJSON({
-      url: `${BASE_URL}/api/webhook?finalize=1`,
-      body: {
-        mediaGroupId,
-        chatId: message.chat.id
-      },
-      delay: DELAY_SEC,
-      deduplicationId: mediaGroupId
-    });
-    console.log('QStash publish result', publishResult);
+    try {
+      const publishResult = await qstash.publishJSON({
+        url: `${BASE_URL}/api/webhook?finalize=1`,
+        body: {
+          mediaGroupId,
+          chatId: message.chat.id
+        },
+        delay: DELAY_SEC,
+        deduplicationId: mediaGroupId
+      });
+      console.log('✅ QStash publish 成功：', publishResult);
+    } catch (err) {
+      console.error('❌ QStash publish 抛出异常：', err);
+    }
   } else {
-    // 单条转发
     try {
       const tgResp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/copyMessage`, {
         method: 'POST',
