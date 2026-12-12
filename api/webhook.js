@@ -24,13 +24,13 @@ export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ ok: false });
   }
-
   const body = req.body;
 
   if (req.query.action === "sendAlbum") {
     const mgId = body.mgId;
     const fromChatId = body.fromChatId;
     const keyList = `album:${mgId}:list`;
+    const keyFlag = `album:${mgId}:scheduled`;
 
     const msgIds = await redis.lrange(keyList, 0, -1);
     console.log("📤 相册回调，ids:", msgIds);
@@ -48,6 +48,7 @@ export default async function handler(req, res) {
       console.log("⚠️ 相册列表为空", mgId);
     }
     await redis.del(keyList);
+    await redis.del(keyFlag);
     return res.status(200).json({ ok: true });
   }
 
@@ -67,18 +68,16 @@ export default async function handler(req, res) {
     const keyFlag = `album:${mgId}:scheduled`;
 
     await redis.rpush(keyList, msg.message_id);
-    await redis.expire(keyList, 60); // 每次收到都刷新过期
+    await redis.expire(keyList, 120);
+    await redis.expire(keyFlag, 120);
 
     const alreadyScheduled = await redis.get(keyFlag);
     if (!alreadyScheduled) {
-      await redis.set(keyFlag, "1", { ex: 60 });
+      await redis.set(keyFlag, "1");
       await qstash.publishJSON({
         url: `${BASE_URL}/api/webhook?action=sendAlbum`,
-        body: {
-          mgId,
-          fromChatId: msg.chat.id
-        },
-        delay: 3000
+        body: { mgId, fromChatId: msg.chat.id },
+        delay: 4000
       });
       console.log("✅ 相册新建调度", mgId);
     } else {
