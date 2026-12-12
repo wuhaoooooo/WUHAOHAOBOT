@@ -11,7 +11,14 @@ const qstash = new Client({ token: process.env.QSTASH_TOKEN });
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID;
 const BASE_URL = process.env.BASE_URL || 'https://project-xorn6.vercel.app';
-const TELEGRAM_SECRET = process.env.TELEGRAM_SECRET; // 可选，建议设置
+const TELEGRAM_SECRET = process.env.TELEGRAM_SECRET; // 可选
+
+// ===== 防抖参数 =====
+const QUIET_MS = 4000;      // 静默期：多久没新消息就认为相册收齐了
+const FIRST_DELAY = 4;      // 首次调度延迟（秒）
+const RETRY_DELAY = 3;      // 每次重新调度延迟（秒）
+const MAX_WAIT_MS = 20000;  // 硬上限：最多等 20 秒，防止无限重排
+const KEY_TTL = 120;        // Redis key 存活时间
 
 async function tg(method, payload) {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -32,37 +39,69 @@ export default async function handler(req, res) {
   }
 
   // ============================================================
-  // 1. QStash 回调分支（必须放在最前面，且不依赖 update.message）
+  // 1. QStash 回调分支
   // ============================================================
   if (req.query?.finalize === '1') {
     try {
-      // 校验 QStash 签名（如果配置了 QSTASH_CURRENT_SIGNING_KEY）
-      // 生产环境建议启用，见文末说明
-      const { mediaGroupId, chatId } = req.body || {};
+      const { mediaGroupId, chatId, firstSeenAt } = req.body || {};
       if (!mediaGroupId || !chatId) {
         return res.status(200).json({ ok: true });
       }
 
-      const key = `media_group:${mediaGroupId}`;
+      const listKey = `media_group:${mediaGroupId}`;
+      const lastAtKey = `media_group_last:${mediaGroupId}`;
+      const doneKey = `media_group_done:${mediaGroupId}`;
+      const firstKey = `media_group_first:${mediaGroupId}`;
 
-      // 加锁：防止多个并发的 QStash 任务重复发送
-      const lock = await redis.set(`finalized:${mediaGroupId}`, '1', {
-        nx: true,
-        ex: 120,
-      });
-      if (!lock) {
-        // 已经被处理过了，直接退出
+      // 已处理过就直接退出（幂等）
+      const done = await redis.get(doneKey);
+      if (done) {
         return res.status(200).json({ ok: true });
       }
 
-      // 给一点时间让最后一批消息写入 Redis（防抖兜底）
-      await new Promise((r) => setTimeout(r, 300));
+      const now = Date.now();
 
-      const messageIds = await redis.lrange(key, 0, -1);
+      // 记录首次触发时间（如果调用方没传或 Redis 里没有）
+      let firstTs = Number(firstSeenAt) || 0;
+      if (!firstTs) {
+        const cachedFirst = await redis.get(firstKey);
+        firstTs = cachedFirst ? Number(cachedFirst) : now;
+        await redis.set(firstKey, String(firstTs), { ex: KEY_TTL });
+      }
+
+      // 读取最后一条消息的写入时间
+      const lastAtStr = await redis.get(lastAtKey);
+      const lastAt = lastAtStr ? Number(lastAtStr) : 0;
+      const sinceLast = now - lastAt;
+      const totalWaited = now - firstTs;
+
+      // 两种情况需要继续等：
+      //   a) 静默期未满：还有可能来新图
+      //   b) 尚未达到硬上限，可以再多等一会
+      if (sinceLast < QUIET_MS && totalWaited < MAX_WAIT_MS) {
+        // 重新排一个任务，继续等
+        await qstash.publishJSON({
+          url: `${BASE_URL}/api/webhook?finalize=1`,
+          body: { mediaGroupId, chatId, firstSeenAt: firstTs },
+          delay: RETRY_DELAY,
+          deduplicationId: `mg_retry_${mediaGroupId}_${now}`, // 每次重排用唯一 id，避免被去重
+        });
+        return res.status(200).json({ ok: true, waiting: true });
+      }
+
+      // 静默期已过 或 达到硬上限 → 真正处理
+      // 用 setnx 抢锁，防止并发重复发送
+      const lock = await redis.set(doneKey, '1', { nx: true, ex: KEY_TTL });
+      if (!lock) {
+        return res.status(200).json({ ok: true });
+      }
+
+      const messageIds = await redis.lrange(listKey, 0, -1);
 
       if (messageIds && messageIds.length > 0) {
-        // Telegram copyMessages 每次最多 100 条，够用
-        const ids = messageIds.map((id) => parseInt(id, 10)).filter(Boolean);
+        const ids = Array.from(
+          new Set(messageIds.map((id) => parseInt(id, 10)).filter(Boolean))
+        ).sort((a, b) => a - b); // 去重 + 递增排序，防止 copyMessages 400
 
         const result = await tg('copyMessages', {
           chat_id: TARGET_GROUP_ID,
@@ -84,8 +123,11 @@ export default async function handler(req, res) {
       }
 
       // 清理
-      await redis.del(key);
+      await redis.del(listKey);
+      await redis.del(lastAtKey);
+      await redis.del(firstKey);
       await redis.del(`replied:${mediaGroupId}`);
+      // doneKey 保留到 TTL 过期即可，作为幂等标记
     } catch (e) {
       console.error('[finalize] error:', e);
     }
@@ -111,7 +153,6 @@ export default async function handler(req, res) {
     }
   }
 
-  // 是否是一条"转发来的"消息
   const isForward =
     message.forward_origin ||
     message.forward_from ||
@@ -131,15 +172,32 @@ export default async function handler(req, res) {
 
     if (mediaGroupId) {
       // ---------- 相册 ----------
-      const key = `media_group:${mediaGroupId}`;
-      await redis.rpush(key, message.message_id.toString());
-      await redis.expire(key, 120); // 延长 TTL，避免抖动丢数据
-
-      // 只回复一次
+      const listKey = `media_group:${mediaGroupId}`;
+      const lastAtKey = `media_group_last:${mediaGroupId}`;
+      const firstKey = `media_group_first:${mediaGroupId}`;
       const repliedKey = `replied:${mediaGroupId}`;
+
+      // 写入 message_id 并刷新过期时间
+      await redis.rpush(listKey, message.message_id.toString());
+      await redis.expire(listKey, KEY_TTL);
+
+      // 记录"最后一条消息到达时间"（防抖核心）
+      const now = Date.now();
+      await redis.set(lastAtKey, String(now), { ex: KEY_TTL });
+
+      // 记录首次到达时间（用于计算总等待上限）
+      const firstOk = await redis.set(firstKey, String(now), {
+        nx: true,
+        ex: KEY_TTL,
+      });
+      const firstTs = firstOk
+        ? now
+        : Number((await redis.get(firstKey)) || now);
+
+      // 只回复一次"已收到"
       const alreadyReplied = await redis.get(repliedKey);
       if (!alreadyReplied) {
-        const ok = await redis.set(repliedKey, '1', { nx: true, ex: 120 });
+        const ok = await redis.set(repliedKey, '1', { nx: true, ex: KEY_TTL });
         if (ok) {
           await tg('sendMessage', {
             chat_id: message.chat.id,
@@ -148,17 +206,15 @@ export default async function handler(req, res) {
         }
       }
 
-      // 关键：每个 mediaGroup 只发一次 QStash 任务，避免竞争
-      // 使用 deduplicationId 让 QStash 在窗口期内去重
+      // 每次有新消息都排一个新任务。
+      // 注意：不依赖 deduplicationId 去重（去重会妨碍"延长等待"的语义），
+      // 而靠 doneKey 的 setnx 保证最终只发送一次。
+      // 用时间戳做 deduplicationId，保证每次都是新任务。
       await qstash.publishJSON({
         url: `${BASE_URL}/api/webhook?finalize=1`,
-        body: {
-          mediaGroupId,
-          chatId: message.chat.id,
-        },
-        delay: 3,
-        // 关键：相同 mediaGroupId 的多次 publish 只保留一个任务
-        deduplicationId: `mg_${mediaGroupId}`,
+        body: { mediaGroupId, chatId: message.chat.id, firstSeenAt: firstTs },
+        delay: FIRST_DELAY,
+        deduplicationId: `mg_${mediaGroupId}_${now}`,
       });
     } else {
       // ---------- 单条消息 ----------
