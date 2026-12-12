@@ -42,7 +42,7 @@ export default async function handler(req, res) {
         }
         console.log("✅ 相册全部发送完成", mgId);
       } catch (e) {
-        console.error("❌ 相册发送失败：", e.response?.data || e.message);
+        console.error("❌ Telegram 转发报错：", e.response?.data || e.message);
       }
     } else {
       console.log("⚠️ 相册列表为空", mgId);
